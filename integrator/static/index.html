@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Оформление заказа | Альфа</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-content">
+      <div class="brand">
+        <span class="brand-name">Альфа</span>
+        <span class="brand-description">Интегратор каталога и заказов</span>
+      </div>
+      <p class="availability" id="catalog-availability" data-state="loading" role="status">Проверяем каталог…</p>
+    </div>
+  </header>
+
+  <main class="container">
+    <h1>Оформление заказа</h1>
+    <div class="workspace">
+      <section class="panel" aria-labelledby="catalog-heading">
+        <div class="panel-heading">
+          <h2 id="catalog-heading">Каталог товаров</h2>
+          <button class="button button-secondary" id="refresh-catalog" type="button" disabled>Обновить каталог</button>
+        </div>
+
+        <table aria-labelledby="catalog-heading">
+          <thead>
+            <tr>
+              <th scope="col">Артикул</th>
+              <th scope="col">Наименование</th>
+              <th scope="col" class="stock-column">Остаток</th>
+            </tr>
+          </thead>
+          <tbody id="catalog-rows"></tbody>
+        </table>
+        <p class="catalog-message" id="catalog-message" role="status">Загружаем товары…</p>
+      </section>
+
+      <section class="panel" aria-labelledby="order-heading">
+        <div class="panel-heading">
+          <h2 id="order-heading">Новый заказ</h2>
+        </div>
+
+        <form id="order-form" novalidate>
+          <div class="field">
+            <label for="product">Товар</label>
+            <select id="product" aria-describedby="selected-stock" required disabled>
+              <option value="">Выберите товар</option>
+            </select>
+            <p class="field-hint" id="selected-stock" role="status">Выберите товар, чтобы узнать остаток.</p>
+          </div>
+
+          <div class="field">
+            <label for="quantity">Количество, шт.</label>
+            <input id="quantity" type="number" inputmode="numeric" min="1" step="1" value="1"
+                   aria-describedby="quantity-hint" required disabled>
+            <p class="field-hint" id="quantity-hint" aria-live="polite">Укажите целое число от 1.</p>
+          </div>
+
+          <button class="button button-primary" id="submit-order" type="submit" disabled>Оформить заказ</button>
+        </form>
+
+        <div role="status" aria-live="polite" aria-atomic="true">
+          <div class="order-result" id="order-result" hidden>
+            <p class="result-title" id="result-title"></p>
+            <p class="result-text" id="result-text"></p>
+            <dl class="order-details" id="order-details" hidden>
+              <dt>Заказ</dt><dd id="result-order-id"></dd>
+              <dt>Товар</dt><dd id="result-product"></dd>
+              <dt>Количество</dt><dd id="result-quantity"></dd>
+            </dl>
+            <p class="retry-note" id="retry-note" hidden>Повторная проверка использует данные текущего заказа. При перезагрузке страницы возможность продолжить операцию может быть потеряна.</p>
+          </div>
+        </div>
+        <noscript><p class="catalog-message" data-state="error">Включите JavaScript, чтобы загрузить каталог и оформить заказ.</p></noscript>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
