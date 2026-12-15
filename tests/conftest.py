@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 import os
 import re
 import subprocess
@@ -9,6 +8,7 @@ from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
 from importlib import import_module
+from itertools import count
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
@@ -17,36 +17,15 @@ from time import monotonic
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_TIMEOUT = 0.6
-LOG_FIELDS = (
-    "timestamp", "event", "request_id", "operation_id", "service", "method",
-    "path", "request", "response", "status_code", "duration_ms", "outcome",
-    "error", "phase", "previous_phase", "retry",
-)
 
 
-def logged_integrator():
-    from integrator.app import app
-
-    class TestJsonFormatter(logging.Formatter):
-        def format(self, record):
-            fields = vars(record)
-            return json.dumps(
-                {key: fields[key] for key in LOG_FIELDS if key in fields},
-                ensure_ascii=False, allow_nan=False,
-            )
-
-    handler = logging.FileHandler(os.environ["LOG_PATH"], encoding="utf-8")
-    handler.setFormatter(TestJsonFormatter())
-    logger = logging.getLogger("integrator")
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    return app
+def reject_nonfinite_json(value):
+    raise ValueError(f"Недопустимая константа JSON: {value}")
 
 
 def fault_service():
@@ -81,6 +60,15 @@ def fault_service():
         method = request.method
         seen[method, path] += 1
         attempt = seen[method, path]
+
+        if method == "GET" and path in {"/products", "/products/P001"}:
+            if fault == "catalog_non_json_all_reads":
+                return PlainTextResponse("not JSON")
+            if fault == "catalog_invalid_text":
+                content = "Ошибка каталога\r\n".encode() + b"\xff\x01" + b"x" * 5000
+                return Response(content, media_type="text/plain")
+            if fault == "catalog_nonfinite_json":
+                return Response(b'{"stock":[NaN,Infinity,-Infinity]}', media_type="application/json")
 
         if method == "GET" and path == "/products/P001":
             if fault == "catalog_timeout":
@@ -181,9 +169,12 @@ class Stack:
     log_path: Path
 
     def log(self):
-        return [
-            json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()
-        ]
+        with self.log_path.open(encoding="utf-8") as log:
+            return [json.loads(line, parse_constant=reject_nonfinite_json) for line in log]
+
+
+class ServerStartupError(RuntimeError):
+    pass
 
 
 @pytest.fixture
@@ -198,7 +189,7 @@ def start_server():
             if factory:
                 command.append("--factory")
             process = subprocess.Popen(
-                command, cwd=ROOT, env={**os.environ, **(env or {})},
+                command, cwd=ROOT, env={**os.environ, "PYTHONIOENCODING": "utf-8", **(env or {})},
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace",
             )
@@ -223,7 +214,7 @@ def start_server():
                 except Empty:
                     pytest.fail(f"{target}: startup timed out\n{''.join(output)}")
                 if line is None:
-                    pytest.fail(f"{target}: exited before startup\n{''.join(output)}")
+                    raise ServerStartupError(f"{target}: exited before startup\n{''.join(output)}")
                 output.append(line)
                 address = re.search(r"Uvicorn running on (http://127\.0\.0\.1:\d+)", line)
                 if address:
@@ -238,7 +229,9 @@ def start_server():
 
 @pytest.fixture
 def start_stack(start_server, tmp_path):
-    def start(*, catalog_fault=None, orders_fault=None):
+    stack_numbers = count(1)
+
+    def start(*, catalog_fault=None, orders_fault=None, log_path=None):
         def external(service, fault):
             if fault is None:
                 return start_server(f"{service}.app:app")
@@ -249,8 +242,9 @@ def start_stack(start_server, tmp_path):
 
         catalog = external("catalog", catalog_fault)
         orders = external("orders", orders_fault)
-        log_path = tmp_path / "integration.log"
-        integrator = start_server("conftest:logged_integrator", factory=True, env={
+        if log_path is None:
+            log_path = tmp_path / f"stack-{next(stack_numbers)}" / "logs" / "integration.log"
+        integrator = start_server("integrator.app:app", env={
             "CATALOG_URL": catalog.url,
             "ORDERS_URL": orders.url,
             "HTTP_TIMEOUT_SECONDS": str(UPSTREAM_TIMEOUT),

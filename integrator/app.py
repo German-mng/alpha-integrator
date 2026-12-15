@@ -1,17 +1,20 @@
 import logging
 from contextlib import asynccontextmanager
+from time import perf_counter
 from typing import Annotated
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import FastAPI, Header, Request, Response
+from fastapi import Body, FastAPI, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
+from typing_extensions import NotRequired, TypedDict
 
 from .clients import (
     CallContext,
     CatalogClient,
+    ErrorDetails,
     OperationBody,
     Order,
     OrderBody,
@@ -20,6 +23,7 @@ from .clients import (
     Settings,
     UpstreamError,
 )
+from .logging_config import integration_logging
 from .workflow import ApiError, ErrorCode, OrderWorkflow, read_error
 
 
@@ -29,16 +33,17 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = Settings.from_env()
-    async with (
-        httpx.AsyncClient(
-            base_url=settings.catalog_url, timeout=settings.timeout, trust_env=False
-        ) as catalog_http,
-        httpx.AsyncClient(
-            base_url=settings.orders_url, timeout=settings.timeout, trust_env=False
-        ) as orders_http,
-    ):
-        app.state.workflow = OrderWorkflow(CatalogClient(catalog_http), OrdersClient(orders_http))
-        yield
+    with integration_logging():
+        async with (
+            httpx.AsyncClient(
+                base_url=settings.catalog_url, timeout=settings.timeout, trust_env=False
+            ) as catalog_http,
+            httpx.AsyncClient(
+                base_url=settings.orders_url, timeout=settings.timeout, trust_env=False
+            ) as orders_http,
+        ):
+            app.state.workflow = OrderWorkflow(CatalogClient(catalog_http), OrdersClient(orders_http))
+            yield
 
 
 app = FastAPI(title="Интегратор каталога и заказов", lifespan=lifespan)
@@ -48,8 +53,19 @@ class OrderResult(Order):
     request_id: str
 
 
+class ApiErrorResult(TypedDict):
+    error: ErrorDetails
+    request_id: str
+    operation_id: NotRequired[str]
+
+
+def error_doc(description: str) -> dict:
+    return {"model": ApiErrorResult, "description": description}
+
+
 @app.middleware("http")
 async def identify_request(request: Request, call_next):
+    started_at = perf_counter()
     request.state.context = CallContext(str(uuid4()))
     request.state.context.log(
         logger, "request_started", method=request.method, path=request.url.path,
@@ -58,6 +74,7 @@ async def identify_request(request: Request, call_next):
     request.state.context.log(
         logger, "request_finished", method=request.method, path=request.url.path,
         status_code=response.status_code,
+        duration_ms=round((perf_counter() - started_at) * 1000, 3),
     )
     return response
 
@@ -97,7 +114,14 @@ async def handle_http_error(request: Request, exc: HTTPException) -> JSONRespons
     return error_response(request, exc.status_code, code, message, headers=exc.headers)
 
 
-@app.get("/api/products")
+@app.get(
+    "/api/products",
+    response_description="Список товаров с текущими остатками.",
+    responses={
+        502: error_doc("Каталог вернул некорректный ответ."),
+        503: error_doc("Сервис каталога недоступен."),
+    },
+)
 async def products(request: Request) -> Products:
     try:
         return await request.app.state.workflow.catalog.products(request.state.context)
@@ -105,11 +129,28 @@ async def products(request: Request) -> Products:
         raise ApiError(read_error(exc, ErrorCode.CATALOG_UNAVAILABLE)) from None
 
 
-@app.post("/api/orders", status_code=201, responses={200: {"model": OrderResult}})
+@app.post(
+    "/api/orders",
+    status_code=201,
+    response_description="Заказ создан, остаток уменьшен.",
+    responses={
+        200: {"model": OrderResult, "description": "Возвращён ранее созданный заказ."},
+        202: error_doc(ErrorCode.OUTCOME_UNKNOWN.message),
+        404: error_doc(ErrorCode.PRODUCT_NOT_FOUND.message),
+        409: error_doc("Недостаточно товара или ключ операции конфликтует с предыдущим запросом."),
+        422: error_doc(ErrorCode.VALIDATION_ERROR.message),
+        502: error_doc(ErrorCode.UPSTREAM_INVALID_RESPONSE.message),
+        503: error_doc(
+            "Сервис недоступен, создание заказа отклонено или восстановление остатка не подтверждено."
+        ),
+    },
+)
 async def place_order(
     request: Request,
     response: Response,
-    order: OrderBody,
+    order: Annotated[OrderBody, Body(openapi_examples={
+        "keyboard": {"summary": "Две клавиатуры", "value": {"product_id": "P001", "quantity": 2}},
+    })],
     idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
 ) -> OrderResult:
     operation_id = str(idempotency_key)

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -64,6 +65,29 @@ def calls_for(services, request_id):
         record for record in services.log()
         if record["event"] == "upstream_call" and record["request_id"] == request_id
     ]
+
+
+def events_for(services, request_id):
+    return [record for record in services.log() if record["request_id"] == request_id]
+
+
+def assert_logged_result(events, status, operation_id=None, code=None):
+    assert [row["event"] for row in events].count("request_started") == 1
+    assert [row["event"] for row in events].count("request_finished") == 1
+    started, *middle, finished = events
+    assert started["event"] == "request_started"
+    assert started["operation_id"] is None
+    assert {row["operation_id"] for row in events[1:]} == {operation_id}
+    assert finished["event"] == "request_finished"
+    assert finished["status_code"] == status
+    assert finished["duration_ms"] >= 0
+    assert (started["method"], started["path"]) == (finished["method"], finished["path"])
+    errors = [row for row in middle if row["event"] == "api_error"]
+    if code is None:
+        assert errors == []
+    else:
+        error, = errors
+        assert (error["status_code"], error["error"]) == (status, code)
 
 
 def paths(calls):
@@ -171,6 +195,8 @@ def test_t06_invalid_requests(services):
         row["request_id"] for row in records
         if row["event"] == "api_error" and row["error"] == "VALIDATION_ERROR"
     } == ids
+    for request_id in ids:
+        assert_logged_result(events_for(services, request_id), 422, code="VALIDATION_ERROR")
     assert_state(services)
 
 
@@ -180,7 +206,17 @@ def test_t07_catalog_unavailable(services):
     error = assert_error(place(services, key), 503, "CATALOG_UNAVAILABLE", key)
     error_list = assert_error(services.integrator.http.get("/api/products"), 503, "CATALOG_UNAVAILABLE")
     assert error["request_id"] != error_list["request_id"]
-    assert paths(calls_for(services, error["request_id"])) == [("GET", "/products/P001")]
+    call, = calls_for(services, error["request_id"])
+    assert paths([call]) == [("GET", "/products/P001")]
+    assert call["operation_id"] == key
+    assert call["status_code"] is None
+    assert call["request"] is None
+    assert call["response"] is None
+    assert call["outcome"] == "not_sent"
+    assert call["error"] in {"ConnectError", "ConnectTimeout"}
+    assert call["duration_ms"] >= 0
+    assert_logged_result(events_for(services, error["request_id"]), 503, key, "CATALOG_UNAVAILABLE")
+    assert_logged_result(events_for(services, error_list["request_id"]), 503, code="CATALOG_UNAVAILABLE")
     response = services.orders.http.get("/orders")
     assert response.status_code == 200
     assert response.json() == {"orders": []}
@@ -265,6 +301,12 @@ def test_t12_invalid_catalog_read(start_stack, fault, status, code, outcome):
     if fault == "catalog_timeout":
         assert call["error"] == "ReadTimeout"
         assert call["response"] is None
+        assert call["status_code"] is None
+    elif fault == "catalog_non_json":
+        assert call["error"] == "INVALID_JSON"
+        assert call["response"] == "not JSON"
+        assert call["status_code"] == 200
+    assert_logged_result(events_for(stack, error["request_id"]), status, key, code)
     assert_state(stack)
 
 
@@ -290,11 +332,19 @@ def test_t14_retry_unknown_creation(start_stack):
     assert paths(calls_for(stack, unknown["request_id"]))[-2:] == [
         ("POST", "/orders"), ("GET", f"/orders/by-operation/{key}"),
     ]
+    before_retry = events_for(stack, unknown["request_id"])
+    assert_logged_result(before_retry, 202, key, "OUTCOME_UNKNOWN")
+    assert any(row["event"] == "check_pending_order" for row in before_retry)
     assert_state(stack, p001=8)
     order = assert_order(place(stack, key), key)
+    assert order["request_id"] != unknown["request_id"]
     assert paths(calls_for(stack, order["request_id"])) == [
         ("GET", f"/orders/by-operation/{key}"), ("POST", "/orders"),
     ]
+    retried = events_for(stack, order["request_id"])
+    assert_logged_result(retried, 201, key)
+    retry_attempt, = [row for row in retried if row["event"] == "order_creation_attempt"]
+    assert retry_attempt["retry"] is True
     assert_state(stack, p001=8, orders=(order,))
 
 
@@ -325,7 +375,23 @@ def test_t15_retry_only_compensation(start_stack):
     conflict = assert_error(place(stack, key, quantity=3), 409, "IDEMPOTENCY_CONFLICT", key)
     assert calls_for(stack, conflict["request_id"]) == []
     repeat = assert_error(place(stack, key), 503, "ORDER_REJECTED", key)
-    assert paths(calls_for(stack, repeat["request_id"])) == [("POST", "/stock/restore")]
+    compensation = events_for(stack, failed["request_id"])
+    assert_logged_result(compensation, 503, key, "COMPENSATION_FAILED")
+    assert [row["event"] for row in compensation if "compensation" in row["event"]] == [
+        "compensation_attempt", "check_compensation",
+    ]
+    assert any(
+        row["event"] == "operation_transition" and row["phase"] == "COMPENSATING"
+        for row in compensation
+    )
+    retried = events_for(stack, repeat["request_id"])
+    assert_logged_result(retried, 503, key, "ORDER_REJECTED")
+    assert [row["event"] for row in retried if "compensation" in row["event"]] == ["compensation_attempt"]
+    restore, = calls_for(stack, repeat["request_id"])
+    assert paths([restore]) == [("POST", "/stock/restore")]
+    assert restore["request"] == {**DEFAULT_ORDER, "operation_id": key}
+    assert restore["response"] == {**restore["request"], "state": "restored"}
+    assert restore["status_code"] == 200
     assert_state(stack)
 
 
@@ -354,3 +420,134 @@ def test_t16_no_creation_until_debit_confirmed(start_stack, fault):
         expected.append(("POST", "/stock/debit"))
     assert paths(calls_for(stack, order["request_id"])) == [*expected, ("POST", "/orders")]
     assert_state(stack, p001=8, orders=(order,))
+
+
+def test_t17_http_log_fields_and_correlation(services):
+    assert services.log_path.is_file()
+    client = services.integrator.http
+    listing = client.get("/api/products", headers={"Authorization": "Bearer synthetic-test-value"})
+    assert listing.status_code == 200
+    key = str(uuid4())
+    order = assert_order(place(services, key), key)
+    replay = assert_order(place(services, key), key, status=200)
+    assert replay["request_id"] != order["request_id"]
+
+    records = services.log()
+    calls = [row for row in records if row["event"] == "upstream_call"]
+    assert paths(calls) == [
+        ("GET", "/products"), ("GET", "/products/P001"), ("GET", f"/orders/by-operation/{key}"),
+        ("POST", "/stock/debit"), ("POST", "/orders"),
+    ]
+    required = {
+        "timestamp", "event", "request_id", "operation_id", "service", "method",
+        "path", "request", "response", "status_code", "duration_ms", "outcome", "error",
+    }
+    for call in calls:
+        assert required <= call.keys()
+        assert UUID(call["request_id"])
+        assert datetime.fromisoformat(call["timestamp"]).utcoffset() == timedelta(0)
+        assert call["duration_ms"] >= 0
+        assert call["error"] is None
+
+    listing_call, product_call, preflight, debit, creation = calls
+    assert listing_call["request"] is None
+    assert listing_call["response"] == listing.json()
+    assert listing_call["status_code"] == 200
+    assert_logged_result(events_for(services, listing_call["request_id"]), 200)
+    assert product_call["response"] == {"id": "P001", "name": "Клавиатура", "stock": 10}
+    assert preflight["status_code"] == 404
+    assert preflight["outcome"] == "not_found"
+    data = {**DEFAULT_ORDER, "operation_id": key}
+    assert debit["request"] == creation["request"] == data
+    assert debit["response"] == {**data, "state": "debited"}
+    assert creation["response"] == {k: v for k, v in order.items() if k != "request_id"}
+    assert [call["status_code"] for call in calls] == [200, 200, 404, 200, 201]
+
+    created_events = events_for(services, order["request_id"])
+    assert_logged_result(created_events, 201, key)
+    assert [row["phase"] for row in created_events if row["event"] == "operation_transition"] == [
+        "DEBIT_PENDING", "DEBITED", "ORDER_PENDING", "SUCCEEDED",
+    ]
+    replay_events = events_for(services, replay["request_id"])
+    assert_logged_result(replay_events, 200, key)
+    repeat, = [row for row in replay_events if row["event"] == "operation_requested"]
+    assert repeat["phase"] == "SUCCEEDED"
+    assert repeat["request"] == data
+
+    raw = services.log_path.read_bytes()
+    assert "Клавиатура".encode() in raw
+    assert b"synthetic-test-value" not in raw
+    assert len(raw.split(b"\n")) == len(records) + 1
+    assert raw.endswith(b"\n")
+
+
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("catalog_invalid_text", "Ошибка каталога\r\n�\x01"),
+    ("catalog_nonfinite_json", '{"stock":[NaN,Infinity,-Infinity]}'),
+])
+def test_t17_log_handles_unsafe_upstream_text(start_stack, fault, expected):
+    stack = start_stack(catalog_fault=fault)
+    error = assert_error(stack.integrator.http.get("/api/products"), 502, "UPSTREAM_INVALID_RESPONSE")
+    call, = calls_for(stack, error["request_id"])
+    assert (call["outcome"], call["error"], call["status_code"]) == ("invalid", "INVALID_JSON", 200)
+    if fault == "catalog_invalid_text":
+        assert call["response"].startswith(expected)
+        assert call["response"].endswith("…")
+        assert len(call["response"]) < 4200
+        assert expected not in stack.log_path.read_text(encoding="utf-8")
+    else:
+        assert call["response"] == expected
+    assert expected not in error["error"]["message"]
+    assert_logged_result(events_for(stack, error["request_id"]), 502, code="UPSTREAM_INVALID_RESPONSE")
+
+
+def test_t17_openapi_matches_live_responses(start_stack):
+    stack = start_stack(orders_fault="retry_create")
+    client = stack.integrator.http
+    schema = client.get("/openapi.json").json()
+    assert client.get("/docs").status_code == 200
+    products = schema["paths"]["/api/products"]["get"]
+    orders = schema["paths"]["/api/orders"]["post"]
+    assert set(products["responses"]) == {"200", "502", "503"}
+    assert set(orders["responses"]) == {"200", "201", "202", "404", "409", "422", "502", "503"}
+    for operation in (products, orders):
+        for response in operation["responses"].values():
+            assert any("а" <= char.lower() <= "я" for char in response["description"])
+    contract = orders["requestBody"]["content"]["application/json"]
+    assert contract["examples"]["keyboard"]["value"] == DEFAULT_ORDER
+    header, = orders["parameters"]
+    assert (header["in"], header["name"], header["required"], header["schema"]["format"]) == (
+        "header", "Idempotency-Key", True, "uuid",
+    )
+
+    components = schema["components"]["schemas"]
+    error_schema = components["ApiErrorResult"]
+    assert set(error_schema["required"]) == {"error", "request_id"}
+    assert error_schema["properties"]["operation_id"]["type"] == "string"
+    assert error_schema["properties"]["error"]["$ref"] == "#/components/schemas/ErrorDetails"
+
+    def check_shape(operation, response, status, component):
+        assert response.status_code == status, response.text
+        documented = operation["responses"][str(status)]["content"]["application/json"]["schema"]
+        assert documented["$ref"] == f"#/components/schemas/{component}"
+        body = response.json()
+        structure = components[component]
+        assert set(structure["required"]) <= body.keys() <= structure["properties"].keys()
+        if component == "ApiErrorResult":
+            assert body["error"].keys() == components["ErrorDetails"]["properties"].keys()
+
+    key = str(uuid4())
+    check_shape(products, client.get("/api/products"), 200, "Products")
+    check_shape(orders, place(stack, key), 202, "ApiErrorResult")
+    check_shape(orders, place(stack, key), 201, "OrderResult")
+    check_shape(orders, place(stack, key), 200, "OrderResult")
+    check_shape(orders, place(stack, str(uuid4()), product_id="P999"), 404, "ApiErrorResult")
+    check_shape(orders, place(stack, key, quantity=3), 409, "ApiErrorResult")
+    check_shape(orders, client.post("/api/orders", json=DEFAULT_ORDER), 422, "ApiErrorResult")
+    stack.catalog.stop()
+    check_shape(products, client.get("/api/products"), 503, "ApiErrorResult")
+    check_shape(orders, place(stack, str(uuid4())), 503, "ApiErrorResult")
+
+    invalid = start_stack(catalog_fault="catalog_non_json_all_reads")
+    check_shape(products, invalid.integrator.http.get("/api/products"), 502, "ApiErrorResult")
+    check_shape(orders, place(invalid, str(uuid4())), 502, "ApiErrorResult")
