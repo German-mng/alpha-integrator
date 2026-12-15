@@ -1,0 +1,23 @@
+# Python and tools
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+# Runtime and local environment
+logs/
+*.log
+.env
+.env.*
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+# Temporary files
+*.tmp
+~$*.docx
