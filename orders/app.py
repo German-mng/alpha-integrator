@@ -3,9 +3,11 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from starlette.exceptions import HTTPException
 
 
 Identifier = Annotated[str, StringConstraints(strict=True, pattern=r"\S")]
@@ -41,6 +43,15 @@ _orders: dict[str, Order] = {}
 _lock = Lock()
 
 
+class ErrorDetails(BaseModel):
+    code: str
+    message: str
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorDetails
+
+
 def error_response(status_code: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
@@ -60,7 +71,17 @@ async def handle_validation_error(
     return error_response(422, "VALIDATION_ERROR", "Проверьте параметры запроса.")
 
 
-@app.post("/orders", status_code=201, responses={200: {"model": Order}})
+@app.exception_handler(HTTPException)
+async def handle_http_error(request: Request, exc: HTTPException) -> Response:
+    if exc.status_code == 400 and request.method == "POST":
+        return error_response(422, "VALIDATION_ERROR", "Проверьте параметры запроса.")
+    return await http_exception_handler(request, exc)
+
+
+@app.post(
+    "/orders", status_code=201,
+    responses={200: {"model": Order}, 409: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
 def create_order(order_request: OrderRequest, response: Response) -> Order:
     with _lock:
         order = _orders.get(order_request.operation_id)
@@ -78,7 +99,10 @@ def create_order(order_request: OrderRequest, response: Response) -> Order:
         return order
 
 
-@app.get("/orders/by-operation/{operation_id:path}")
+@app.get(
+    "/orders/by-operation/{operation_id:path}",
+    responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
 def get_order(operation_id: Identifier) -> Order:
     with _lock:
         order = _orders.get(operation_id)

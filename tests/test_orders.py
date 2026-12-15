@@ -164,6 +164,10 @@ def test_reject_invalid_required_fields(orders):
 def test_reject_malformed_json(orders):
     response = orders.post("/orders", content="{", headers={"Content-Type": "application/json"})
     assert_error(response, 422, "VALIDATION_ERROR")
+    response = orders.post(
+        "/orders", content=b'{"product_id":"\xff"}', headers={"Content-Type": "application/json"},
+    )
+    assert_error(response, 422, "VALIDATION_ERROR")
     assert_orders(orders)
 
 

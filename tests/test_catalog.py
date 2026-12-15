@@ -6,6 +6,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from threading import Barrier, Thread
 from time import monotonic
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -144,6 +145,10 @@ def test_reject_invalid_request_bodies(catalog, path):
         catalog.post(path, content="{", headers={"Content-Type": "application/json"}),
         422, "VALIDATION_ERROR",
     )
+    assert_error(
+        catalog.post(path, content=b'{"product_id":"\xff"}', headers={"Content-Type": "application/json"}),
+        422, "VALIDATION_ERROR",
+    )
     assert_error(catalog.get("/stock/operations/op-1"), 404, "OPERATION_NOT_FOUND")
     assert_stock(catalog, 10)
 
@@ -189,9 +194,10 @@ def test_restore_unknown_operation(catalog):
     assert_stock(catalog, 10)
 
 
-def test_get_operation_state(catalog):
-    path = "/stock/operations/op-1"
-    change = stock_change()
+@pytest.mark.parametrize("operation_id", ["op-1", "batch/op-1"])
+def test_get_operation_state(catalog, operation_id):
+    path = "/stock/operations/" + quote(operation_id, safe="")
+    change = stock_change(operation_id=operation_id)
     assert_error(catalog.get(path), 404, "OPERATION_NOT_FOUND")
     assert_operation(catalog.post("/stock/debit", json=change), change, "debited")
     assert_operation(catalog.get(path), change, "debited")

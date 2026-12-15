@@ -287,6 +287,7 @@ def test_t11_concurrent_replay_and_conflict(services):
     ("catalog_timeout", 503, "CATALOG_UNAVAILABLE", "transport"),
     ("catalog_non_json", 502, "UPSTREAM_INVALID_RESPONSE", "invalid"),
     ("catalog_invalid_stock", 502, "UPSTREAM_INVALID_RESPONSE", "invalid"),
+    ("catalog_invalid_encoding", 502, "UPSTREAM_INVALID_RESPONSE", "invalid"),
     ("catalog_wrong_product", 502, "UPSTREAM_INVALID_RESPONSE", "invalid"),
 ])
 def test_t12_invalid_catalog_read(start_stack, fault, status, code, outcome):
@@ -306,6 +307,9 @@ def test_t12_invalid_catalog_read(start_stack, fault, status, code, outcome):
         assert call["error"] == "INVALID_JSON"
         assert call["response"] == "not JSON"
         assert call["status_code"] == 200
+    elif fault == "catalog_invalid_encoding":
+        assert call["error"] == "INVALID_CONTENT_ENCODING"
+        assert call["response"] is None
     assert_logged_result(events_for(stack, error["request_id"]), status, key, code)
     assert_state(stack)
 
@@ -323,6 +327,28 @@ def test_t13_confirm_order_after_lost_response(start_stack, fault):
     assert repeat["order_id"] == order["order_id"]
     assert calls_for(stack, repeat["request_id"]) == []
     assert_state(stack, p001=8, orders=(order,))
+
+
+@pytest.mark.parametrize(("fault", "log_error"), [
+    ("order_rejection_invalid_json", "INVALID_JSON"),
+    ("order_rejection_invalid_media", "INVALID_CONTENT_TYPE"),
+])
+def test_t14_malformed_rejection_does_not_restore_committed_order(start_stack, fault, log_error):
+    stack = start_stack(orders_fault=fault)
+    key = str(uuid4())
+    unknown = assert_error(place(stack, key), 202, "OUTCOME_UNKNOWN", key)
+    calls = calls_for(stack, unknown["request_id"])
+    assert paths(calls)[-2:] == [("POST", "/orders"), ("GET", f"/orders/by-operation/{key}")]
+    assert calls[-2]["outcome"] == "invalid"
+    assert calls[-2]["error"] == log_error
+    stored, = stack.orders.http.get("/orders").json()["orders"]
+    assert stored["operation_id"] == key
+    assert_state(stack, p001=8, orders=(stored,))
+
+    recovered = assert_order(place(stack, key), key, status=200)
+    assert recovered["order_id"] == stored["order_id"]
+    assert paths(calls_for(stack, recovered["request_id"])) == [("GET", f"/orders/by-operation/{key}")]
+    assert_state(stack, p001=8, orders=(recovered,))
 
 
 def test_t14_retry_unknown_creation(start_stack):
@@ -499,6 +525,32 @@ def test_t17_log_handles_unsafe_upstream_text(start_stack, fault, expected):
         assert call["response"] == expected
     assert expected not in error["error"]["message"]
     assert_logged_result(events_for(stack, error["request_id"]), 502, code="UPSTREAM_INVALID_RESPONSE")
+
+
+def test_t17_internal_openapi_documents_error_envelopes(services):
+    for server, routes in (
+        (services.catalog, {
+            ("/products/{product_id}", "get"): {404, 422},
+            ("/stock/debit", "post"): {404, 409, 422},
+            ("/stock/restore", "post"): {404, 409, 422},
+            ("/stock/operations/{operation_id}", "get"): {404, 422},
+        }),
+        (services.orders, {
+            ("/orders", "post"): {200, 409, 422},
+            ("/orders/by-operation/{operation_id}", "get"): {404, 422},
+        }),
+    ):
+        spec = server.http.get("/openapi.json").json()
+        for (path, method), statuses in routes.items():
+            responses = spec["paths"][path][method]["responses"]
+            for status in statuses:
+                schema = responses[str(status)]["content"]["application/json"]["schema"]
+                model = "Order" if status == 200 else "ErrorResponse"
+                assert schema["$ref"] == f"#/components/schemas/{model}"
+        models = spec["components"]["schemas"]
+        assert models["ErrorResponse"]["required"] == ["error"]
+        assert models["ErrorResponse"]["properties"]["error"]["$ref"] == "#/components/schemas/ErrorDetails"
+        assert set(models["ErrorDetails"]["required"]) == {"code", "message"}
 
 
 def test_t17_openapi_matches_live_responses(start_stack):

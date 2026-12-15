@@ -75,6 +75,10 @@ def fault_service():
                 await asyncio.sleep(UPSTREAM_TIMEOUT * 3)
             if fault == "catalog_non_json":
                 return PlainTextResponse("not JSON")
+            if fault == "catalog_invalid_encoding":
+                return Response(
+                    b"not gzip", media_type="application/json", headers={"Content-Encoding": "gzip"}
+                )
             if fault == "catalog_invalid_stock":
                 return JSONResponse({"id": "P001", "name": "Keyboard", "stock": True})
             if fault == "catalog_wrong_product":
@@ -86,6 +90,12 @@ def fault_service():
                 both_preflights.set()
             await both_preflights.wait()
 
+        if (
+            fault in {"order_rejection_invalid_json", "order_rejection_invalid_media"}
+            and method == "GET" and path.startswith("/orders/by-operation/") and attempt == 2
+        ):
+            return PlainTextResponse("order lookup unavailable", status_code=503)
+
         if method == "POST" and path == "/orders":
             if fault == "reject_order":
                 return rejected()
@@ -94,6 +104,15 @@ def fault_service():
                 if result.status_code == 201:
                     await asyncio.sleep(UPSTREAM_TIMEOUT * 3)
                 return result
+            if fault in {"order_rejection_invalid_json", "order_rejection_invalid_media"} and attempt == 1:
+                result = await call_next(request)
+                if result.status_code != 201:
+                    return result
+                payload = {"error": {"code": "ORDER_REJECTED", "message": "Test refusal"}}
+                if fault == "order_rejection_invalid_media":
+                    return PlainTextResponse(json.dumps(payload), status_code=503)
+                payload.update(padding="x" * 5000, bad_number=float("nan"))
+                return Response(json.dumps(payload), status_code=503, media_type="application/json")
             if fault == "wrong_order_response" and attempt == 1:
                 result = await call_next(request)
                 if result.status_code == 201:

@@ -2,9 +2,11 @@ from threading import Lock
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from starlette.exceptions import HTTPException
 
 
 Identifier = Annotated[str, StringConstraints(strict=True, pattern=r"\S")]
@@ -52,6 +54,15 @@ _operations: dict[str, StockOperation] = {}
 _lock = Lock()
 
 
+class ErrorDetails(BaseModel):
+    code: str
+    message: str
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorDetails
+
+
 def error_response(status_code: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
@@ -71,6 +82,13 @@ async def handle_validation_error(
     return error_response(422, "VALIDATION_ERROR", "Проверьте параметры запроса.")
 
 
+@app.exception_handler(HTTPException)
+async def handle_http_error(request: Request, exc: HTTPException) -> Response:
+    if exc.status_code == 400 and request.method == "POST":
+        return error_response(422, "VALIDATION_ERROR", "Проверьте параметры запроса.")
+    return await http_exception_handler(request, exc)
+
+
 def matching_operation(change: StockChange) -> StockOperation | None:
     # Вызывается под блокировкой вместе с проверкой и изменением остатка.
     operation = _operations.get(change.operation_id)
@@ -87,7 +105,10 @@ def list_products() -> ProductList:
         return ProductList(products=list(_products.values()))
 
 
-@app.get("/products/{product_id}")
+@app.get(
+    "/products/{product_id}",
+    responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
 def get_product(product_id: Identifier) -> Product:
     with _lock:
         product = _products.get(product_id)
@@ -96,7 +117,10 @@ def get_product(product_id: Identifier) -> Product:
         return product
 
 
-@app.post("/stock/debit")
+@app.post(
+    "/stock/debit",
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
 def debit_stock(change: StockChange) -> StockOperation:
     with _lock:
         operation = matching_operation(change)
@@ -117,7 +141,10 @@ def debit_stock(change: StockChange) -> StockOperation:
         return operation
 
 
-@app.post("/stock/restore")
+@app.post(
+    "/stock/restore",
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
 def restore_stock(change: StockChange) -> StockOperation:
     with _lock:
         operation = matching_operation(change)
@@ -133,7 +160,10 @@ def restore_stock(change: StockChange) -> StockOperation:
         return restored
 
 
-@app.get("/stock/operations/{operation_id}")
+@app.get(
+    "/stock/operations/{operation_id:path}",
+    responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
 def get_stock_operation(operation_id: Identifier) -> StockOperation:
     with _lock:
         operation = _operations.get(operation_id)

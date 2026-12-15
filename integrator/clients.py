@@ -165,13 +165,17 @@ class ServiceClient:
             if len(raw) > MAX_LOG_RESPONSE_BYTES:
                 logged_response += "…"
             try:
-                payload = response.json()
-                if len(raw) <= MAX_LOG_RESPONSE_BYTES:
-                    # Keep structured JSON safe for a UTF-8 JSON Lines formatter.
-                    json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
-                    logged_response = payload
+                payload = json.loads(raw.decode("utf-8"))
+                # Validate the full response before it can confirm an upstream mutation.
+                json.dumps(payload, allow_nan=False, ensure_ascii=False).encode("utf-8")
             except (ValueError, RecursionError):
                 raise UpstreamError("invalid", "INVALID_JSON") from None
+
+            content_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if content_type != "application/json":
+                raise UpstreamError("invalid", "INVALID_CONTENT_TYPE")
+            if len(raw) <= MAX_LOG_RESPONSE_BYTES:
+                logged_response = payload
 
             try:
                 if status in success:
@@ -198,6 +202,10 @@ class ServiceClient:
             outcome = "not_sent"
             error = type(exc).__name__
             raise UpstreamError("not_sent", error) from exc
+        except httpx.DecodingError as exc:
+            outcome = "invalid"
+            error = "INVALID_CONTENT_ENCODING"
+            raise UpstreamError(outcome, error) from exc
         except httpx.RequestError as exc:
             outcome = "transport"
             error = type(exc).__name__

@@ -245,7 +245,9 @@ async function sendOrder(retrying) {
     } else {
       showResult("rejected", "Заказ отклонён", error.message);
       finishOperation();
-      if (retrying || error.code === "ORDER_REJECTED") void refreshCatalog();
+      if (retrying || ["ORDER_REJECTED", "INSUFFICIENT_STOCK", "CATALOG_UNAVAILABLE"].includes(error.code)) {
+        void refreshCatalog();
+      }
     }
   } catch {
     showUnknown("Ответ от сервера не получен. Нажмите «Повторить проверку».");
